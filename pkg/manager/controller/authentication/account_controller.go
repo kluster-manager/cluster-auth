@@ -62,6 +62,15 @@ func (r *AccountReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			return reconcile.Result{}, err
 		}
 	}
+	if err = validateUsername(acc); err != nil {
+		// The Account's ServiceAccount may impersonate spec.username, so an Account must not name an
+		// identity other than its own. Remove any impersonation grant made for it before.
+		if delErr := r.deleteImpersonateClusterRoleAndRoleBinding(ctx, acc); delErr != nil {
+			return reconcile.Result{}, delErr
+		}
+		return reconcile.Result{}, reconcile.TerminalError(r.setStatusFailed(ctx, acc, err))
+	}
+
 	if err = r.createServiceAccount(ctx, acc); err != nil {
 		return reconcile.Result{}, r.setStatusFailed(ctx, acc, err)
 	}
@@ -176,6 +185,23 @@ func (r *AccountReconciler) createGatewayClusterRoleBindingForUser(ctx context.C
 	return nil
 }
 
+// validateUsername checks that spec.username names the Account's own identity: a User-type Account
+// must be named after its username, and that username must have the UserAccountPrefix; a
+// ServiceAccount-type Account must have a username of the form system:serviceaccount:<namespace>:<name>.
+func validateUsername(acc *authenticationv1alpha1.Account) error {
+	if strings.Contains(acc.Spec.Username, common.ServiceAccountPrefix) {
+		name, namespace, err := utils.ExtractServiceAccountNameAndNamespace(acc.Spec.Username)
+		if err != nil || !strings.HasPrefix(acc.Spec.Username, common.ServiceAccountPrefix) || name == "" || namespace == "" {
+			return fmt.Errorf("spec.username %q must be of the form %s<namespace>:<name>", acc.Spec.Username, common.ServiceAccountPrefix)
+		}
+		return nil
+	}
+	if acc.Spec.Username != acc.Name || !strings.HasPrefix(acc.Spec.Username, common.UserAccountPrefix) {
+		return fmt.Errorf("spec.username %q must be equal to the Account name and start with %q", acc.Spec.Username, common.UserAccountPrefix)
+	}
+	return nil
+}
+
 func (r *AccountReconciler) createImpersonateClusterRoleAndRoleBinding(ctx context.Context, acc *authenticationv1alpha1.Account) error {
 	// impersonate clusterRole
 	rules := []rbac.PolicyRule{
@@ -186,18 +212,26 @@ func (r *AccountReconciler) createImpersonateClusterRoleAndRoleBinding(ctx conte
 		},
 	}
 
+	sub := []rbac.Subject{
+		{
+			APIGroup:  "",
+			Kind:      "ServiceAccount",
+			Name:      acc.Name,
+			Namespace: common.AddonAgentInstallNamespace,
+		},
+	}
+
 	if strings.Contains(acc.Spec.Username, common.ServiceAccountPrefix) {
-		name, _, err := utils.ExtractServiceAccountNameAndNamespace(acc.Spec.Username)
+		name, namespace, err := utils.ExtractServiceAccountNameAndNamespace(acc.Spec.Username)
 		if err != nil {
 			return err
 		}
 
-		rules = append(rules, rbac.PolicyRule{
-			APIGroups:     []string{""},
-			Resources:     []string{"serviceaccounts"},
-			Verbs:         []string{"impersonate"},
-			ResourceNames: []string{name},
-		})
+		// A ServiceAccount is impersonated in its namespace, so the grant is a Role in that namespace.
+		// A ClusterRole with resourceNames would allow a ServiceAccount of that name in every namespace.
+		if err := r.createImpersonateServiceAccountRoleAndRoleBinding(ctx, acc, namespace, name, sub); err != nil {
+			return err
+		}
 	} else {
 		rules = append(rules, rbac.PolicyRule{
 			APIGroups:     []string{""},
@@ -209,7 +243,7 @@ func (r *AccountReconciler) createImpersonateClusterRoleAndRoleBinding(ctx conte
 
 	cr := rbac.ClusterRole{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: fmt.Sprintf("%s.impersonate", acc.Name),
+			Name: impersonateName(acc),
 			OwnerReferences: []metav1.OwnerReference{
 				*metav1.NewControllerRef(acc, authenticationv1alpha1.GroupVersion.WithKind("Account")),
 			},
@@ -225,15 +259,6 @@ func (r *AccountReconciler) createImpersonateClusterRoleAndRoleBinding(ctx conte
 	})
 	if err != nil {
 		return err
-	}
-
-	sub := []rbac.Subject{
-		{
-			APIGroup:  "",
-			Kind:      "ServiceAccount",
-			Name:      acc.Name,
-			Namespace: common.AddonAgentInstallNamespace,
-		},
 	}
 
 	crb := rbac.ClusterRoleBinding{
@@ -263,6 +288,85 @@ func (r *AccountReconciler) createImpersonateClusterRoleAndRoleBinding(ctx conte
 	}
 
 	return nil
+}
+
+func (r *AccountReconciler) createImpersonateServiceAccountRoleAndRoleBinding(ctx context.Context, acc *authenticationv1alpha1.Account, namespace, name string, sub []rbac.Subject) error {
+	role := rbac.Role{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      impersonateName(acc),
+			Namespace: namespace,
+			OwnerReferences: []metav1.OwnerReference{
+				*metav1.NewControllerRef(acc, authenticationv1alpha1.GroupVersion.WithKind("Account")),
+			},
+		},
+		Rules: []rbac.PolicyRule{
+			{
+				APIGroups:     []string{""},
+				Resources:     []string{"serviceaccounts"},
+				Verbs:         []string{"impersonate"},
+				ResourceNames: []string{name},
+			},
+		},
+	}
+
+	_, err := cu.CreateOrPatch(ctx, r.Client, &role, func(obj client.Object, createOp bool) client.Object {
+		in := obj.(*rbac.Role)
+		in.ObjectMeta = role.ObjectMeta
+		in.Rules = role.Rules
+		return in
+	})
+	if err != nil {
+		return err
+	}
+
+	rb := rbac.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      role.Name,
+			Namespace: namespace,
+			OwnerReferences: []metav1.OwnerReference{
+				*metav1.NewControllerRef(acc, authenticationv1alpha1.GroupVersion.WithKind("Account")),
+			},
+		},
+		Subjects: sub,
+		RoleRef: rbac.RoleRef{
+			APIGroup: rbac.GroupName,
+			Kind:     "Role",
+			Name:     role.Name,
+		},
+	}
+
+	_, err = cu.CreateOrPatch(ctx, r.Client, &rb, func(obj client.Object, createOp bool) client.Object {
+		in := obj.(*rbac.RoleBinding)
+		in.ObjectMeta = rb.ObjectMeta
+		in.Subjects = rb.Subjects
+		in.RoleRef = rb.RoleRef
+		return in
+	})
+	return err
+}
+
+// deleteImpersonateClusterRoleAndRoleBinding deletes the impersonation ClusterRole and
+// ClusterRoleBinding of acc, if acc controls them.
+func (r *AccountReconciler) deleteImpersonateClusterRoleAndRoleBinding(ctx context.Context, acc *authenticationv1alpha1.Account) error {
+	for _, obj := range []client.Object{&rbac.ClusterRoleBinding{}, &rbac.ClusterRole{}} {
+		if err := r.Get(ctx, client.ObjectKey{Name: impersonateName(acc)}, obj); err != nil {
+			if errors.IsNotFound(err) {
+				continue
+			}
+			return err
+		}
+		if !metav1.IsControlledBy(obj, acc) {
+			continue
+		}
+		if err := r.Delete(ctx, obj); client.IgnoreNotFound(err) != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func impersonateName(acc *authenticationv1alpha1.Account) string {
+	return fmt.Sprintf("%s.impersonate", acc.Name)
 }
 
 // updateConditions adds or updates a condition in the conditions array.
