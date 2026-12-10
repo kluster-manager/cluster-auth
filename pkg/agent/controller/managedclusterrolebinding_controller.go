@@ -24,6 +24,7 @@ import (
 	"github.com/kluster-manager/cluster-auth/pkg/utils"
 
 	rbac "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	cu "kmodules.xyz/client-go/client"
@@ -163,40 +164,52 @@ func (r *ManagedClusterRoleBindingReconciler) addFinalizerIfNeeded(managedCRB *a
 	return nil
 }
 
+// deleteAssociatedResources deletes the ClusterRoleBinding and the RoleBindings that Reconcile
+// created for managedCRB. Reconcile names them after managedCRB and copies its labels, so only
+// objects with that name whose labels include managedCRB's labels are deleted. It never deletes
+// by label selector alone: an MCRB without labels gives an empty selector, which matches every
+// object on the cluster.
 func (r *ManagedClusterRoleBindingReconciler) deleteAssociatedResources(managedCRB *authzv1alpah1.ManagedClusterRoleBinding) error {
-	crList := rbac.ClusterRoleList{}
-	err := r.SpokeClient.List(context.TODO(), &crList, client.MatchingLabelsSelector{
-		Selector: labels.SelectorFromSet(managedCRB.Labels),
-	})
-	if err == nil {
-		for _, cr := range crList.Items {
-			if err := r.SpokeClient.Delete(context.TODO(), &cr); err != nil {
+	ctx := context.TODO()
+	sel := labels.SelectorFromSet(managedCRB.Labels)
+
+	var crb rbac.ClusterRoleBinding
+	if err := r.SpokeClient.Get(ctx, client.ObjectKey{Name: managedCRB.Name}, &crb); err == nil {
+		if sel.Matches(labels.Set(crb.Labels)) {
+			if err := r.SpokeClient.Delete(ctx, &crb); client.IgnoreNotFound(err) != nil {
 				return err
 			}
 		}
+	} else if !apierrors.IsNotFound(err) {
+		return err
 	}
 
-	crbList := rbac.ClusterRoleBindingList{}
-	err = r.SpokeClient.List(context.TODO(), &crbList, client.MatchingLabelsSelector{
-		Selector: labels.SelectorFromSet(managedCRB.Labels),
-	})
-	if err == nil {
-		for _, crb := range crbList.Items {
-			if err := r.SpokeClient.Delete(context.TODO(), &crb); err != nil {
-				return err
-			}
+	// RoleBindings are in roleRef.namespaces. Listing by labels also finds those left in
+	// namespaces that were since removed from roleRef.namespaces; it is done only with a
+	// non-empty selector, and only objects named after managedCRB are deleted.
+	var rbs []rbac.RoleBinding
+	if !sel.Empty() {
+		var rbList rbac.RoleBindingList
+		if err := r.SpokeClient.List(ctx, &rbList, client.MatchingLabelsSelector{Selector: sel}); err != nil {
+			return err
+		}
+		rbs = append(rbs, rbList.Items...)
+	}
+	for _, ns := range managedCRB.RoleRef.Namespaces {
+		var rb rbac.RoleBinding
+		if err := r.SpokeClient.Get(ctx, client.ObjectKey{Namespace: ns, Name: managedCRB.Name}, &rb); err == nil {
+			rbs = append(rbs, rb)
+		} else if !apierrors.IsNotFound(err) {
+			return err
 		}
 	}
-
-	rbList := rbac.RoleBindingList{}
-	err = r.SpokeClient.List(context.TODO(), &rbList, client.MatchingLabelsSelector{
-		Selector: labels.SelectorFromSet(managedCRB.Labels),
-	})
-	if err == nil {
-		for _, rb := range rbList.Items {
-			if err := r.SpokeClient.Delete(context.TODO(), &rb); err != nil {
-				return err
-			}
+	for i := range rbs {
+		rb := &rbs[i]
+		if rb.Name != managedCRB.Name || !sel.Matches(labels.Set(rb.Labels)) {
+			continue
+		}
+		if err := r.SpokeClient.Delete(ctx, rb); client.IgnoreNotFound(err) != nil {
+			return err
 		}
 	}
 

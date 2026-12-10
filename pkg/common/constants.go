@@ -28,6 +28,9 @@ const (
 	UserAuthLabel               = "authentication.k8s.appscode.com/user"
 	HubOwnerLabel               = "authentication.k8s.appscode.com/hub-owner"
 	HubClusterIdLabel           = "cluster.k8s.appscode.com/cluster-id"
+	// FanoutOfLabel is set on each ManagedClusterRoleBinding created for a ManagedClusterSetRoleBinding,
+	// to the name of that ManagedClusterSetRoleBinding.
+	FanoutOfLabel = "authorization.k8s.appscode.com/fanout-of"
 
 	ServiceAccountPrefix = "system:serviceaccount:"
 )
