@@ -30,4 +30,6 @@ const (
 	HubClusterIdLabel           = "cluster.k8s.appscode.com/cluster-id"
 
 	ServiceAccountPrefix = "system:serviceaccount:"
+	// UserAccountPrefix is the prefix of the name and username of a User-type Account.
+	UserAccountPrefix = "ace.user."
 )
